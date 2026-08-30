@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 
-set -euo pipefail
+set -Eeuo pipefail
 
-PAPER_API="https://api.papermc.io/v2"
+SCRIPT_VERSION="1.1.0"
 
-SCRIPT_VERSION="1.0.0"
+PAPER_API="https://fill.papermc.io/v3"
+PAPER_USER_AGENT="minecraft-server-tools/${SCRIPT_VERSION} (https://github.com/TheOR3O/minecraft-server-tools)"
 
 CURRENT_USER="$(id -un)"
 HOME_DIR="$HOME"
@@ -13,25 +14,58 @@ SERVER_DIR=""
 SERVER_JAR=""
 MINECRAFT_VERSION=""
 PAPER_BUILD=""
+PAPER_DOWNLOAD_URL=""
+PAPER_SHA256=""
+
 MAX_RAM=""
 INITIAL_RAM=""
-SERVER_PORT="25565"
 
+SERVER_PORT="25565"
 AUTO_RESTART="true"
-NO_GUI="true"
 
 PACKAGE_MANAGER=""
 
-print_header() {
+TEMP_DIR=""
+CLEANUP_DONE="false"
+
+trap 'cleanup' EXIT
+
+cleanup() {
+    if [[ "$CLEANUP_DONE" == "true" ]]; then
+        return
+    fi
+
+    CLEANUP_DONE="true"
+
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        rm -rf "$TEMP_DIR"
+    fi
+}
+
+error() {
+    printf '\nError: %s\n' "$*" >&2
+    exit 1
+}
+
+header() {
     printf '\n%s\n\n' "$1"
 }
 
-print_error() {
-    printf '\nError: %s\n' "$1" >&2
+command_exists() {
+    command -v "$1" >/dev/null 2>&1
 }
 
-pause() {
-    read -r -p "Press Enter to continue..."
+prompt() {
+    local variable="$1"
+    local message="$2"
+    local default="${3:-}"
+
+    if [[ -n "$default" ]]; then
+        read -r -p "$message [$default]: " "$variable" </dev/tty
+        eval "$variable=\"\${$variable:-\$default}\""
+    else
+        read -r -p "$message" "$variable" </dev/tty
+    fi
 }
 
 ask_yes_no() {
@@ -41,10 +75,10 @@ ask_yes_no() {
 
     while true; do
         if [[ "$default" == "true" ]]; then
-            read -r -p "$question [Y/n] " answer
+            read -r -p "$question [Y/n] " answer </dev/tty
             answer="${answer:-y}"
         else
-            read -r -p "$question [y/N] " answer
+            read -r -p "$question [y/N] " answer </dev/tty
             answer="${answer:-n}"
         fi
 
@@ -60,10 +94,6 @@ ask_yes_no() {
                 ;;
         esac
     done
-}
-
-command_exists() {
-    command -v "$1" >/dev/null 2>&1
 }
 
 detect_package_manager() {
@@ -82,73 +112,59 @@ detect_package_manager() {
     fi
 }
 
-install_package() {
-    local package="$1"
+install_packages() {
+    local packages=("$@")
 
     detect_package_manager
 
+    [[ -n "$PACKAGE_MANAGER" ]] || error \
+        "No supported package manager was found."
+
     case "$PACKAGE_MANAGER" in
         apt)
-            sudo apt-get update
-            sudo apt-get install -y "$package"
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive \
+                apt-get install -y -qq "${packages[@]}"
             ;;
+
         dnf)
-            sudo dnf install -y "$package"
+            sudo dnf install -y -q "${packages[@]}"
             ;;
+
         yum)
-            sudo yum install -y "$package"
+            sudo yum install -y -q "${packages[@]}"
             ;;
+
         pacman)
-            sudo pacman -Sy --noconfirm "$package"
+            sudo pacman -Sy --noconfirm "${packages[@]}"
             ;;
+
         zypper)
-            sudo zypper --non-interactive install "$package"
-            ;;
-        *)
-            print_error "Could not find a supported package manager."
-            exit 1
+            sudo zypper --non-interactive install "${packages[@]}"
             ;;
     esac
 }
 
-install_java() {
-    print_header "Installing Java"
+install_base_dependencies() {
+    local missing=()
 
-    echo "Java 21 or newer is required by this installer."
-    echo "Java was not detected, so it will be installed automatically."
-    echo
+    command_exists curl || missing+=("curl")
+    command_exists jq || missing+=("jq")
+    command_exists screen || missing+=("screen")
 
-    detect_package_manager
+    if [[ "${#missing[@]}" -eq 0 ]]; then
+        return
+    fi
 
-    case "$PACKAGE_MANAGER" in
-        apt)
-            sudo apt-get update
-            sudo apt-get install -y openjdk-21-jre-headless
-            ;;
-        dnf)
-            sudo dnf install -y java-21-openjdk-headless
-            ;;
-        yum)
-            sudo yum install -y java-21-openjdk-headless
-            ;;
-        pacman)
-            sudo pacman -Sy --noconfirm jre21-openjdk
-            ;;
-        zypper)
-            sudo zypper --non-interactive install java-21-openjdk-headless
-            ;;
-        *)
-            print_error "Could not automatically install Java."
-            echo
-            echo "Supported package managers:"
-            echo "  apt"
-            echo "  dnf"
-            echo "  yum"
-            echo "  pacman"
-            echo "  zypper"
-            exit 1
-            ;;
-    esac
+    header "Installing required software"
+
+    echo "Installing: ${missing[*]}"
+
+    install_packages "${missing[@]}"
+
+    command_exists curl || error "curl could not be installed."
+    command_exists jq || error "jq could not be installed."
+    command_exists screen || error "screen could not be installed."
 }
 
 get_java_major() {
@@ -158,20 +174,9 @@ get_java_major() {
     fi
 
     local version
-
     version="$(java -version 2>&1 | head -n 1 || true)"
 
-    if [[ "$version" =~ \"([0-9]+)\. ]]; then
-        echo "${BASH_REMATCH[1]}"
-        return
-    fi
-
     if [[ "$version" =~ \"([0-9]+)\" ]]; then
-        echo "${BASH_REMATCH[1]}"
-        return
-    fi
-
-    if [[ "$version" =~ ([0-9]+)\. ]]; then
         echo "${BASH_REMATCH[1]}"
         return
     fi
@@ -179,141 +184,195 @@ get_java_major() {
     echo "0"
 }
 
-check_java() {
-    local java_major
+install_java_debian() {
+    local required="$1"
 
-    java_major="$(get_java_major)"
-
-    if [[ "$java_major" -lt 21 ]]; then
-        install_java
-        java_major="$(get_java_major)"
-    fi
-
-    if [[ "$java_major" -lt 21 ]]; then
-        print_error "Java 21 or newer could not be detected after installation."
-        exit 1
-    fi
-
-    echo "Java $java_major detected."
-}
-
-check_screen() {
-    if command_exists screen; then
-        return
-    fi
-
-    print_header "Installing screen"
-
-    echo "screen is required for the server console."
-    echo "Installing it automatically..."
-
-    install_package screen
-
-    if ! command_exists screen; then
-        print_error "screen could not be installed."
-        exit 1
-    fi
-}
-
-get_json() {
-    local url="$1"
-
-    curl \
-        --fail \
-        --silent \
-        --show-error \
-        --location \
-        "$url"
-}
-
-download_file() {
-    local url="$1"
-    local destination="$2"
-
-    echo
-    echo "Downloading:"
-    echo "$url"
-    echo
-
-    curl \
-        --fail \
-        --location \
-        --progress-bar \
-        --output "$destination" \
-        "$url"
-
-    echo
-    echo "Download complete."
-}
-
-calculate_initial_ram() {
-    local maximum="$1"
-    local number
-    local unit
-
-    number="${maximum%[GgMm]}"
-    unit="${maximum: -1}"
-
-    if [[ "$unit" == "G" || "$unit" == "g" ]]; then
-        local initial=$((number / 2))
-
-        if [[ "$initial" -lt 1 ]]; then
-            initial="512M"
-        else
-            initial="${initial}G"
+    if (( required == 25 )); then
+        if ! command_exists wget; then
+            install_packages wget
         fi
 
-        echo "$initial"
-        return
-    fi
-
-    if [[ "$unit" == "M" || "$unit" == "m" ]]; then
-        local initial=$((number / 2))
-
-        if [[ "$initial" -lt 512 ]]; then
-            initial="512M"
-        else
-            initial="${initial}M"
+        if ! command_exists gpg; then
+            install_packages gnupg
         fi
 
-        echo "$initial"
+        if ! command_exists ca-certificates; then
+            install_packages ca-certificates
+        fi
+
+        if ! command_exists apt-transport-https; then
+            install_packages apt-transport-https
+        fi
+
+        sudo mkdir -p /usr/share/keyrings
+
+        wget -qO- \
+            https://apt.corretto.aws/corretto.key |
+            sudo gpg \
+                --dearmor \
+                -o /usr/share/keyrings/corretto-keyring.gpg
+
+        echo \
+            "deb [signed-by=/usr/share/keyrings/corretto-keyring.gpg] https://apt.corretto.aws stable main" |
+            sudo tee /etc/apt/sources.list.d/corretto.list \
+            >/dev/null
+
+        sudo apt-get update -qq
+
+        sudo DEBIAN_FRONTEND=noninteractive \
+            apt-get install -y -qq \
+            java-25-amazon-corretto-jdk \
+            libxi6 \
+            libxtst6 \
+            libxrender1
+    else
+        sudo apt-get update -qq
+
+        sudo DEBIAN_FRONTEND=noninteractive \
+            apt-get install -y -qq \
+            openjdk-21-jre
+    fi
+}
+
+install_java() {
+    local required="$1"
+
+    header "Installing Java $required"
+
+    detect_package_manager
+
+    case "$PACKAGE_MANAGER" in
+        apt)
+            install_java_debian "$required"
+            ;;
+
+        dnf)
+            if (( required == 25 )); then
+                sudo rpm --import \
+                    https://yum.corretto.aws/corretto.key
+
+                sudo curl \
+                    -fsSL \
+                    -o /etc/yum.repos.d/corretto.repo \
+                    https://yum.corretto.aws/corretto.repo
+
+                sudo dnf install -y \
+                    java-25-amazon-corretto-devel
+            else
+                sudo dnf install -y java-21-openjdk
+            fi
+            ;;
+
+        yum)
+            if (( required == 25 )); then
+                sudo rpm --import \
+                    https://yum.corretto.aws/corretto.key
+
+                sudo curl \
+                    -fsSL \
+                    -o /etc/yum.repos.d/corretto.repo \
+                    https://yum.corretto.aws/corretto.repo
+
+                sudo yum install -y \
+                    java-25-amazon-corretto-devel
+            else
+                sudo yum install -y java-21-openjdk
+            fi
+            ;;
+
+        pacman)
+            if (( required == 25 )); then
+                sudo pacman -Sy --noconfirm \
+                    jdk-openjdk
+            else
+                sudo pacman -Sy --noconfirm \
+                    jre21-openjdk
+            fi
+            ;;
+
+        zypper)
+            if (( required == 25 )); then
+                sudo zypper --non-interactive \
+                    install java-25-openjdk
+            else
+                sudo zypper --non-interactive \
+                    install java-21-openjdk
+            fi
+            ;;
+
+        *)
+            error "Could not determine a supported package manager."
+            ;;
+    esac
+}
+
+ensure_java() {
+    local required="$1"
+    local installed
+
+    installed="$(get_java_major)"
+
+    if (( installed >= required )); then
+        echo "Java $installed detected."
         return
     fi
 
-    print_error "Invalid RAM format."
-    exit 1
+    if (( installed > 0 )); then
+        echo "Java $installed detected."
+        echo "Java $required is required."
+    else
+        echo "Java is not installed."
+    fi
+
+    install_java "$required"
+
+    installed="$(get_java_major)"
+
+    if (( installed < required )); then
+        error "Java $required could not be detected after installation."
+    fi
+
+    echo "Java $installed is ready."
 }
 
-validate_ram() {
-    local ram="$1"
+required_java_for_version() {
+    local version="$1"
 
-    if [[ "$ram" =~ ^[0-9]+[Gg]$ ]]; then
-        return 0
+    if [[ "$version" =~ ^26\. ]]; then
+        echo "25"
+        return
     fi
 
-    if [[ "$ram" =~ ^[0-9]+[Mm]$ ]]; then
-        return 0
+    if [[ "$version" =~ ^1\.(20|21)(\.|$) ]]; then
+        echo "21"
+        return
     fi
 
-    return 1
-}
-
-validate_port() {
-    local port="$1"
-
-    if ! [[ "$port" =~ ^[0-9]+$ ]]; then
-        return 1
+    if [[ "$version" =~ ^1\.(17|18|19)(\.|$) ]]; then
+        echo "17"
+        return
     fi
 
-    if (( port < 1 || port > 65535 )); then
-        return 1
+    if [[ "$version" =~ ^1\.16\.5 ]]; then
+        echo "16"
+        return
     fi
 
-    return 0
+    if [[ "$version" =~ ^1\.(12|13|14|15)(\.|$) ]]; then
+        echo "11"
+        return
+    fi
+
+    if [[ "$version" =~ ^1\.(7|8|9|10|11)(\.|$) ]]; then
+        echo "8"
+        return
+    fi
+
+    echo "25"
 }
 
 choose_server_directory() {
-    print_header "Server location"
+    header "Server location"
 
     echo "  1) ~/minecraft"
     echo "  2) ~/Minecraft"
@@ -323,23 +382,23 @@ choose_server_directory() {
 
     local choice
 
-    read -r -p "Choose [1]: " choice
+    read -r -p "Choose [1]: " choice </dev/tty
     choice="${choice:-1}"
 
     case "$choice" in
         1)
             SERVER_DIR="$HOME_DIR/minecraft"
             ;;
+
         2)
             SERVER_DIR="$HOME_DIR/Minecraft"
             ;;
-        3)
-            read -r -p "Enter server directory: " SERVER_DIR
 
-            if [[ -z "$SERVER_DIR" ]]; then
-                print_error "No directory was entered."
-                exit 1
-            fi
+        3)
+            read -r -p "Enter server directory: " SERVER_DIR </dev/tty
+
+            [[ -n "$SERVER_DIR" ]] || error \
+                "No directory was entered."
 
             if [[ "$SERVER_DIR" == "~/"* ]]; then
                 SERVER_DIR="$HOME_DIR/${SERVER_DIR#~/}"
@@ -349,12 +408,13 @@ choose_server_directory() {
                 SERVER_DIR="$(pwd)/$SERVER_DIR"
             fi
             ;;
+
         4)
             SERVER_DIR="$(pwd)"
             ;;
+
         *)
-            print_error "Invalid choice."
-            exit 1
+            error "Invalid choice."
             ;;
     esac
 
@@ -368,35 +428,54 @@ choose_server_directory() {
 
     SERVER_JAR="$SERVER_DIR/server.jar"
 
-    # Create the EULA immediately and silently.
+    # Create the EULA silently.
     printf 'eula=true\n' > "$SERVER_DIR/eula.txt"
 }
 
+get_paper_project() {
+    curl \
+        --fail \
+        --silent \
+        --show-error \
+        --location \
+        --header "User-Agent: $PAPER_USER_AGENT" \
+        "$PAPER_API/projects/paper"
+}
+
+get_paper_builds() {
+    local version="$1"
+
+    curl \
+        --fail \
+        --silent \
+        --show-error \
+        --location \
+        --header "User-Agent: $PAPER_USER_AGENT" \
+        "$PAPER_API/projects/paper/versions/$version/builds"
+}
+
 choose_paper_version() {
-    print_header "Paper version"
+    header "Paper version"
 
     echo "Getting available Minecraft versions..."
 
-    local versions_json
-    versions_json="$(get_json "$PAPER_API/projects/paper")"
+    local project_json
+
+    project_json="$(get_paper_project)" || error \
+        "Could not contact the Paper downloads service."
 
     mapfile -t versions < <(
-        printf '%s' "$versions_json" |
-        python3 -c '
-import json
-import sys
-
-data = json.load(sys.stdin)
-
-for version in data.get("versions", []):
-    print(version)
-'
+        printf '%s' "$project_json" |
+            jq -r '
+                .versions
+                | to_entries[]
+                | .value[]
+            ' |
+            sort -V -r
     )
 
-    if [[ "${#versions[@]}" -eq 0 ]]; then
-        print_error "No Paper versions were returned."
-        exit 1
-    fi
+    [[ "${#versions[@]}" -gt 0 ]] || error \
+        "No Paper versions were returned."
 
     echo
     echo "  1) Latest Minecraft version"
@@ -406,63 +485,61 @@ for version in data.get("versions", []):
 
     local choice
 
-    read -r -p "Choose [1]: " choice
+    read -r -p "Choose [1]: " choice </dev/tty
     choice="${choice:-1}"
 
     case "$choice" in
         1)
-            MINECRAFT_VERSION="${versions[-1]}"
+            MINECRAFT_VERSION="${versions[0]}"
             ;;
+
         2)
             echo
-            echo "Recent Paper versions:"
+            echo "Recent versions:"
             echo
 
-            local start=0
+            local limit="${#versions[@]}"
 
-            if (( ${#versions[@]} > 30 )); then
-                start=$((${#versions[@]} - 30))
-            fi
+            (( limit > 30 )) && limit=30
 
-            local display_number=1
             local i
 
-            for ((i=start; i<${#versions[@]}; i++)); do
-                printf "  %2d) %s\n" "$display_number" "${versions[$i]}"
-                ((display_number++))
+            for ((i=0; i<limit; i++)); do
+                printf "  %2d) %s\n" \
+                    "$((i + 1))" \
+                    "${versions[$i]}"
             done
 
             echo
 
             local selected
 
-            read -r -p "Enter version number: " selected
+            read -r \
+                -p "Enter version number: " \
+                selected </dev/tty
 
-            if ! [[ "$selected" =~ ^[0-9]+$ ]]; then
-                print_error "Invalid version number."
-                exit 1
-            fi
+            [[ "$selected" =~ ^[0-9]+$ ]] || error \
+                "Invalid version number."
 
-            local index=$((start + selected - 1))
+            local index=$((selected - 1))
 
-            if (( index < start || index >= ${#versions[@]} )); then
-                print_error "Invalid version number."
-                exit 1
-            fi
+            (( index >= 0 && index < limit )) || error \
+                "Invalid version number."
 
             MINECRAFT_VERSION="${versions[$index]}"
             ;;
-        3)
-            read -r -p "Enter Minecraft version: " MINECRAFT_VERSION
 
-            if [[ -z "$MINECRAFT_VERSION" ]]; then
-                print_error "No Minecraft version entered."
-                exit 1
-            fi
+        3)
+            read -r \
+                -p "Enter Minecraft version: " \
+                MINECRAFT_VERSION </dev/tty
+
+            [[ -n "$MINECRAFT_VERSION" ]] || error \
+                "No Minecraft version entered."
             ;;
+
         *)
-            print_error "Invalid choice."
-            exit 1
+            error "Invalid choice."
             ;;
     esac
 
@@ -472,94 +549,111 @@ for version in data.get("versions", []):
 }
 
 choose_paper_build() {
-    print_header "Paper build"
+    header "Paper build"
 
     echo "Getting available builds..."
 
     local builds_json
 
-    builds_json="$(
-        get_json \
-        "$PAPER_API/projects/paper/versions/$MINECRAFT_VERSION"
-    )"
+    builds_json="$(get_paper_builds "$MINECRAFT_VERSION")" ||
+        error "Could not get Paper builds for $MINECRAFT_VERSION."
 
-    mapfile -t builds < <(
+    mapfile -t build_ids < <(
         printf '%s' "$builds_json" |
-        python3 -c '
-import json
-import sys
-
-data = json.load(sys.stdin)
-
-for build in data.get("builds", []):
-    print(build)
-'
+            jq -r '
+                map(select(.channel == "STABLE"))
+                | .[]
+                | .id
+            '
     )
 
-    if [[ "${#builds[@]}" -eq 0 ]]; then
-        print_error "No Paper builds were found for $MINECRAFT_VERSION."
-        exit 1
-    fi
+    [[ "${#build_ids[@]}" -gt 0 ]] || error \
+        "No stable Paper builds were found for $MINECRAFT_VERSION."
 
     echo
-    echo "  1) Latest build"
+    echo "  1) Latest stable build"
     echo "  2) Choose a build"
     echo
 
     local choice
 
-    read -r -p "Choose [1]: " choice
+    read -r -p "Choose [1]: " choice </dev/tty
     choice="${choice:-1}"
 
     case "$choice" in
         1)
-            PAPER_BUILD="${builds[-1]}"
+            PAPER_BUILD="${build_ids[0]}"
             ;;
+
         2)
             echo
-            echo "Recent builds:"
+            echo "Recent stable builds:"
             echo
 
-            local start=0
+            local limit="${#build_ids[@]}"
 
-            if (( ${#builds[@]} > 20 )); then
-                start=$((${#builds[@]} - 20))
-            fi
+            (( limit > 20 )) && limit=20
 
             local i
 
-            for ((i=start; i<${#builds[@]}; i++)); do
-                echo "  ${builds[$i]}"
+            for ((i=0; i<limit; i++)); do
+                printf "  %s\n" "${build_ids[$i]}"
             done
 
             echo
 
-            read -r -p "Enter build number: " PAPER_BUILD
+            read -r \
+                -p "Enter build number: " \
+                PAPER_BUILD </dev/tty
 
-            if ! [[ "$PAPER_BUILD" =~ ^[0-9]+$ ]]; then
-                print_error "Invalid build number."
-                exit 1
-            fi
+            [[ "$PAPER_BUILD" =~ ^[0-9]+$ ]] || error \
+                "Invalid build number."
 
             local found=false
 
-            for build in "${builds[@]}"; do
+            for build in "${build_ids[@]}"; do
                 if [[ "$build" == "$PAPER_BUILD" ]]; then
                     found=true
                     break
                 fi
             done
 
-            if [[ "$found" != "true" ]]; then
-                print_error "That Paper build does not exist."
-                exit 1
-            fi
+            [[ "$found" == "true" ]] || error \
+                "That stable Paper build does not exist."
             ;;
+
         *)
-            print_error "Invalid choice."
-            exit 1
+            error "Invalid choice."
             ;;
     esac
+
+    PAPER_DOWNLOAD_URL="$(
+        printf '%s' "$builds_json" |
+            jq -r \
+            --argjson build "$PAPER_BUILD" '
+                .[]
+                | select(.id == $build)
+                | select(.channel == "STABLE")
+                | .downloads["server:default"].url
+            ' |
+            head -n 1
+    )"
+
+    PAPER_SHA256="$(
+        printf '%s' "$builds_json" |
+            jq -r \
+            --argjson build "$PAPER_BUILD" '
+                .[]
+                | select(.id == $build)
+                | select(.channel == "STABLE")
+                | .downloads["server:default"].checksums.sha256
+            ' |
+            head -n 1
+    )"
+
+    [[ -n "$PAPER_DOWNLOAD_URL" ]] &&
+        [[ "$PAPER_DOWNLOAD_URL" != "null" ]] ||
+        error "Paper did not provide a download URL."
 
     echo
     echo "Selected Paper build:"
@@ -567,7 +661,7 @@ for build in data.get("builds", []):
 }
 
 choose_ram() {
-    print_header "Memory"
+    header "Memory"
 
     echo "Choose maximum RAM."
     echo "Initial RAM will automatically be 50% of maximum."
@@ -588,7 +682,7 @@ choose_ram() {
 
     local choice
 
-    read -r -p "Maximum RAM [2]: " choice
+    read -r -p "Maximum RAM [2]: " choice </dev/tty
     choice="${choice:-2}"
 
     case "$choice" in
@@ -602,21 +696,40 @@ choose_ram() {
         8) MAX_RAM="10G" ;;
         9) MAX_RAM="12G" ;;
         10) MAX_RAM="16G" ;;
+
         11)
-            read -r -p "Maximum RAM (example: 8G or 8192M): " MAX_RAM
+            read -r \
+                -p "Maximum RAM (example: 8G or 8192M): " \
+                MAX_RAM </dev/tty
             ;;
+
         *)
-            print_error "Invalid RAM choice."
-            exit 1
+            error "Invalid RAM choice."
             ;;
     esac
 
-    if ! validate_ram "$MAX_RAM"; then
-        print_error "Invalid RAM format."
-        exit 1
-    fi
+    if [[ "$MAX_RAM" =~ ^([0-9]+)[Gg]$ ]]; then
+        local gb="${BASH_REMATCH[1]}"
+        local initial=$((gb / 2))
 
-    INITIAL_RAM="$(calculate_initial_ram "$MAX_RAM")"
+        if (( initial < 1 )); then
+            INITIAL_RAM="512M"
+        else
+            INITIAL_RAM="${initial}G"
+        fi
+
+    elif [[ "$MAX_RAM" =~ ^([0-9]+)[Mm]$ ]]; then
+        local mb="${BASH_REMATCH[1]}"
+        local initial=$((mb / 2))
+
+        if (( initial < 512 )); then
+            INITIAL_RAM="512M"
+        else
+            INITIAL_RAM="${initial}M"
+        fi
+    else
+        error "Invalid RAM format."
+    fi
 
     echo
     echo "Initial RAM:"
@@ -628,7 +741,7 @@ choose_ram() {
 }
 
 configure_startup() {
-    print_header "Startup"
+    header "Startup"
 
     if ask_yes_no \
         "Automatically restart the server after it exits?" \
@@ -638,18 +751,24 @@ configure_startup() {
     else
         AUTO_RESTART="false"
     fi
-
-    NO_GUI="true"
 }
 
 configure_network() {
-    print_header "Network"
+    header "Network"
+
+    local port
 
     while true; do
-        read -r -p "Minecraft port [25565]: " SERVER_PORT
-        SERVER_PORT="${SERVER_PORT:-25565}"
+        read -r \
+            -p "Minecraft port [25565]: " \
+            port </dev/tty
 
-        if validate_port "$SERVER_PORT"; then
+        port="${port:-25565}"
+
+        if [[ "$port" =~ ^[0-9]+$ ]] &&
+            (( port >= 1 && port <= 65535 ))
+        then
+            SERVER_PORT="$port"
             break
         fi
 
@@ -658,7 +777,7 @@ configure_network() {
 }
 
 configure_properties() {
-    print_header "Server properties"
+    header "Server properties"
 
     local motd
     local max_players
@@ -670,16 +789,28 @@ configure_properties() {
     local view_distance
     local simulation_distance
 
-    read -r -p "Server MOTD [A Minecraft Server]: " motd
+    read -r \
+        -p "Server MOTD [A Minecraft Server]: " \
+        motd </dev/tty
+
     motd="${motd:-A Minecraft Server}"
 
-    read -r -p "Maximum players [20]: " max_players
+    read -r \
+        -p "Maximum players [20]: " \
+        max_players </dev/tty
+
     max_players="${max_players:-20}"
 
-    read -r -p "Difficulty [easy]: " difficulty
+    read -r \
+        -p "Difficulty [easy]: " \
+        difficulty </dev/tty
+
     difficulty="${difficulty:-easy}"
 
-    read -r -p "Gamemode [survival]: " gamemode
+    read -r \
+        -p "Gamemode [survival]: " \
+        gamemode </dev/tty
+
     gamemode="${gamemode:-survival}"
 
     if ask_yes_no "Enable PvP?" true; then
@@ -700,10 +831,16 @@ configure_properties() {
         whitelist="false"
     fi
 
-    read -r -p "View distance [10]: " view_distance
+    read -r \
+        -p "View distance [10]: " \
+        view_distance </dev/tty
+
     view_distance="${view_distance:-10}"
 
-    read -r -p "Simulation distance [10]: " simulation_distance
+    read -r \
+        -p "Simulation distance [10]: " \
+        simulation_distance </dev/tty
+
     simulation_distance="${simulation_distance:-10}"
 
     cat > "$SERVER_DIR/server.properties" <<EOF
@@ -723,8 +860,52 @@ white-list=$whitelist
 EOF
 }
 
+download_paper() {
+    header "Downloading Paper"
+
+    TEMP_DIR="$(mktemp -d)"
+
+    local temporary_file="$TEMP_DIR/server.jar"
+
+    echo "Paper $MINECRAFT_VERSION build $PAPER_BUILD"
+    echo
+
+    curl \
+        --fail \
+        --location \
+        --progress-bar \
+        --header "User-Agent: $PAPER_USER_AGENT" \
+        --output "$temporary_file" \
+        "$PAPER_DOWNLOAD_URL"
+
+    echo
+
+    if [[ -n "$PAPER_SHA256" && "$PAPER_SHA256" != "null" ]]; then
+        echo "Verifying download..."
+
+        local actual_sha256
+
+        actual_sha256="$(
+            sha256sum "$temporary_file" |
+                awk '{print $1}'
+        )"
+
+        if [[ "$actual_sha256" != "$PAPER_SHA256" ]]; then
+            error "Paper download checksum verification failed."
+        fi
+
+        echo "Checksum verified."
+    fi
+
+    mv "$temporary_file" "$SERVER_JAR"
+
+    chmod +x "$SERVER_JAR"
+
+    TEMP_DIR=""
+}
+
 create_scripts() {
-    print_header "Creating server scripts"
+    header "Creating server scripts"
 
     mkdir -p "$SERVER_DIR/logs"
 
@@ -734,12 +915,12 @@ create_scripts() {
 SERVER_DIR="$SERVER_DIR"
 SCREEN_NAME="minecraft"
 
+cd "\$SERVER_DIR" || exit 1
+
 if screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server is already running."
     exit 0
 fi
-
-cd "\$SERVER_DIR" || exit 1
 
 screen -dmS "\$SCREEN_NAME" bash -c '
 while true; do
@@ -747,38 +928,36 @@ while true; do
 
     EXIT_CODE=\$?
 
-    echo
-    echo "Minecraft server exited with code \$EXIT_CODE."
-
     if [ "$AUTO_RESTART" != "true" ]; then
         break
     fi
 
+    echo "Server exited with code \$EXIT_CODE."
     echo "Restarting in 5 seconds..."
     sleep 5
 done
 '
 
 echo "Minecraft server started."
-echo "Use ./console.sh to open the console."
+echo "Use ./console.sh to attach to the console."
 EOF
 
-    cat > "$SERVER_DIR/stop.sh" <<EOF
+    cat > "$SERVER_DIR/stop.sh" <<'EOF'
 #!/usr/bin/env bash
 
 SCREEN_NAME="minecraft"
 
-if ! screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+if ! screen -list | grep -q "\.${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server is not running."
     exit 0
 fi
 
-screen -S "\$SCREEN_NAME" -X stuff "stop$(printf '\\r')"
+screen -S "$SCREEN_NAME" -X stuff "stop$(printf '\r')"
 
 echo "Stop command sent."
 
 for i in {1..60}; do
-    if ! screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+    if ! screen -list | grep -q "\.${SCREEN_NAME}[[:space:]]"; then
         echo "Minecraft server stopped."
         exit 0
     fi
@@ -799,25 +978,25 @@ sleep 2
 "$SERVER_DIR/start.sh"
 EOF
 
-    cat > "$SERVER_DIR/console.sh" <<EOF
+    cat > "$SERVER_DIR/console.sh" <<'EOF'
 #!/usr/bin/env bash
 
 SCREEN_NAME="minecraft"
 
-if ! screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+if ! screen -list | grep -q "\.${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server is not running."
     exit 1
 fi
 
-screen -r "\$SCREEN_NAME"
+screen -r "$SCREEN_NAME"
 EOF
 
-    cat > "$SERVER_DIR/status.sh" <<EOF
+    cat > "$SERVER_DIR/status.sh" <<'EOF'
 #!/usr/bin/env bash
 
 SCREEN_NAME="minecraft"
 
-if screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+if screen -list | grep -q "\.${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server: RUNNING"
     screen -list | grep "\.${SCREEN_NAME}[[:space:]]"
 else
@@ -836,83 +1015,40 @@ EOF
 create_readme() {
     cat > "$SERVER_DIR/README.txt" <<EOF
 Minecraft Paper Server
-======================
 
-Minecraft version:
-$MINECRAFT_VERSION
-
-Paper build:
-$PAPER_BUILD
+Minecraft version: $MINECRAFT_VERSION
+Paper build: $PAPER_BUILD
 
 Server directory:
 $SERVER_DIR
 
-Initial RAM:
-$INITIAL_RAM
+Initial RAM: $INITIAL_RAM
+Maximum RAM: $MAX_RAM
 
-Maximum RAM:
-$MAX_RAM
+Server port: $SERVER_PORT
+Automatic restart: $AUTO_RESTART
 
-Server port:
-$SERVER_PORT
-
-Automatic restart:
-$AUTO_RESTART
-
-Generated scripts:
+Scripts:
 
 start.sh
-    Start the server.
+Start the server.
 
 stop.sh
-    Gracefully stop the server.
+Stop the server.
 
 restart.sh
-    Restart the server.
+Restart the server.
 
 console.sh
-    Attach to the Minecraft console.
+Attach to the Minecraft console.
 
 status.sh
-    Check whether the server is running.
-
-server.jar
-    Paper server.
-
-eula.txt
-    Minecraft EULA.
-
-server.properties
-    Minecraft server configuration.
-
-logs/
-    Server logs.
+Check whether the server is running.
 EOF
 }
 
-download_paper() {
-    print_header "Downloading Paper"
-
-    local download_url
-    local temporary_file
-
-    download_url="$PAPER_API/projects/paper/versions/$MINECRAFT_VERSION/builds/$PAPER_BUILD/downloads/paper-$MINECRAFT_VERSION-$PAPER_BUILD.jar"
-
-    temporary_file="$SERVER_DIR/server.jar.tmp"
-
-    rm -f "$temporary_file"
-
-    download_file \
-        "$download_url" \
-        "$temporary_file"
-
-    mv "$temporary_file" "$SERVER_JAR"
-
-    chmod +x "$SERVER_JAR"
-}
-
 show_summary() {
-    print_header "Installation complete"
+    header "Installation complete"
 
     echo "Minecraft version : $MINECRAFT_VERSION"
     echo "Paper build       : $PAPER_BUILD"
@@ -923,41 +1059,28 @@ show_summary() {
     echo "Automatic restart : $AUTO_RESTART"
 
     echo
-
-    echo "Commands:"
-    echo
-
     echo "Start:"
     echo "  cd \"$SERVER_DIR\""
     echo "  ./start.sh"
 
     echo
-
-    echo "Stop:"
-    echo "  ./stop.sh"
-
-    echo
-
-    echo "Restart:"
-    echo "  ./restart.sh"
-
-    echo
-
     echo "Console:"
     echo "  ./console.sh"
 
     echo
+    echo "Stop:"
+    echo "  ./stop.sh"
 
+    echo
     echo "Status:"
     echo "  ./status.sh"
 
     echo
-
     echo "Server installed successfully!"
 }
 
 main() {
-    print_header "Minecraft Paper Server Installer"
+    header "Minecraft Paper Server Installer"
 
     echo "Linux Edition"
     echo "Version: $SCRIPT_VERSION"
@@ -966,25 +1089,17 @@ main() {
     echo "Current user: $CURRENT_USER"
     echo "Home directory: $HOME_DIR"
 
-    if ! command_exists curl; then
-        print_header "Installing curl"
-
-        install_package curl
-    fi
-
-    if ! command_exists python3; then
-        print_header "Installing Python"
-
-        install_package python3
-    fi
+    install_base_dependencies
 
     choose_server_directory
 
-    check_java
-
-    check_screen
-
     choose_paper_version
+
+    local required_java
+
+    required_java="$(required_java_for_version "$MINECRAFT_VERSION")"
+
+    ensure_java "$required_java"
 
     choose_paper_build
 
