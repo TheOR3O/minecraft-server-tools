@@ -346,13 +346,15 @@ calculate_initial_ram() {
 
 validate_ram() {
     local ram="$1"
+    local megabytes
 
     if [[ "$ram" =~ ^[0-9]+[Gg]$ ]]; then
         return 0
     fi
 
     if [[ "$ram" =~ ^[0-9]+[Mm]$ ]]; then
-        return 0
+        megabytes="${ram%[Mm]}"
+        (( 10#$megabytes >= 512 )) && return 0
     fi
 
     return 1
@@ -704,6 +706,7 @@ choose_ram() {
         exit 1
     fi
 
+    MAX_RAM="${MAX_RAM^^}"
     INITIAL_RAM="$(calculate_initial_ram "$MAX_RAM")"
 
     echo
@@ -1059,7 +1062,8 @@ EOF
 
 set -Euo pipefail
 
-SERVER_DIR="$SERVER_DIR"
+SCRIPT_DIR="\$(cd -- "\$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)"
+SERVER_DIR="\$SCRIPT_DIR"
 SCREEN_NAME="minecraft"
 CONFIG="\$SERVER_DIR/.mc-tools.conf"
 
@@ -1067,9 +1071,12 @@ read_config() {
     local key="\$1"
     local default="\$2"
 
-    awk -F= -v key="\$key" \
+    local value
+
+    value="\$(awk -F= -v key="\$key" \
         '\$1 == key { value = substr(\$0, length(key) + 2) } END { print value }' \
-        "\$CONFIG" 2>/dev/null || printf '%s\\n' "\$default"
+        "\$CONFIG" 2>/dev/null || true)"
+    printf '%s\\n' "\${value:-\$default}"
 }
 
 initial_ram="\$(read_config initial_ram 1G)"
@@ -1085,7 +1092,7 @@ fi
 
 export initial_ram maximum_ram auto_restart
 
-if screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+if screen -list | grep -q "\\.\${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server is already running."
     exit 0
 fi
@@ -1126,92 +1133,17 @@ set -Eeuo pipefail
 
 SCREEN_NAME="minecraft"
 
-if ! screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+if ! screen -list | grep -q "\\.\${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server is not running."
     exit 0
 fi
 
 screen -S "\$SCREEN_NAME" -X stuff "stop\$(printf '\\r')"
 
-
-        cat > "$SERVER_DIR/plugin.sh" <<'EOF'
-    #!/usr/bin/env bash
-
-    set -Eeuo pipefail
-
-    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-    PLUGIN_DIR="$SCRIPT_DIR/plugins"
-
-    curl_options=(
-        --fail
-        --silent
-        --show-error
-        --location
-        --proto '=https'
-        --tlsv1.2
-        --retry 3
-        --retry-delay 2
-        --connect-timeout 10
-    )
-
-    download_plugin() {
-        local url="$1"
-        local filename
-        local temporary_file
-
-        if [[ ! "$url" =~ ^https://[^[:space:]]+$ ]]; then
-            echo "Invalid plugin URL. Only HTTPS URLs are accepted." >&2
-            return 1
-        fi
-
-        filename="${url##*/}"
-        filename="${filename%%\?*}"
-
-        if [[ ! "$filename" =~ ^[A-Za-z0-9._-]+\.jar$ ]]; then
-            echo "Plugin URL must point to a .jar file: $url" >&2
-            return 1
-        fi
-
-        mkdir -p "$PLUGIN_DIR"
-        temporary_file="$PLUGIN_DIR/.${filename}.$$"
-
-        echo "Downloading $filename..."
-        rm -f "$temporary_file"
-        curl "${curl_options[@]}" --output "$temporary_file" "$url"
-
-        if [[ ! -s "$temporary_file" ]]; then
-            rm -f "$temporary_file"
-            echo "Downloaded plugin is empty: $filename" >&2
-            return 1
-        fi
-
-        mv -f "$temporary_file" "$PLUGIN_DIR/$filename"
-        echo "Installed: $PLUGIN_DIR/$filename"
-    }
-
-    if screen -list 2>/dev/null | grep -q '\.minecraft[[:space:]]'; then
-        echo "Stop the Minecraft server before installing plugins." >&2
-        exit 1
-    fi
-
-    if (( $# > 0 )); then
-        for url in "$@"; do
-            download_plugin "$url"
-        done
-    else
-        echo "Paste an HTTPS plugin .jar URL, or press Enter to finish."
-        while true; do
-            read -r -p "Plugin URL: " url < /dev/tty
-            [[ -z "$url" ]] && break
-            download_plugin "$url"
-        done
-    fi
-    EOF
 echo "Stop command sent."
 
 for i in {1..60}; do
-            "$SERVER_DIR/plugin.sh"
-    if ! screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+    if ! screen -list | grep -q "\\.\${SCREEN_NAME}[[:space:]]"; then
         echo "Minecraft server stopped."
         exit 0
     fi
@@ -1223,19 +1155,95 @@ echo "Server did not stop within 60 seconds."
 exit 1
 EOF
 
+    cat > "$SERVER_DIR/plugin.sh" <<'EOF'
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_DIR="$SCRIPT_DIR/plugins"
+
+curl_options=(
+    --fail
+    --silent
+    --show-error
+    --location
+    --proto '=https'
+    --tlsv1.2
+    --retry 3
+    --retry-delay 2
+    --connect-timeout 10
+)
+
+download_plugin() {
+    local url="$1"
+    local filename
+    local temporary_file
+
+    if [[ ! "$url" =~ ^https://[^[:space:]]+$ ]]; then
+        echo "Invalid plugin URL. Only HTTPS URLs are accepted." >&2
+        return 1
+    fi
+
+    filename="${url##*/}"
+    filename="${filename%%\?*}"
+
+    if [[ ! "$filename" =~ ^[A-Za-z0-9._-]+\.jar$ ]]; then
+        echo "Plugin URL must point to a .jar file: $url" >&2
+        return 1
+    fi
+
+    mkdir -p "$PLUGIN_DIR"
+    temporary_file="$(mktemp "$PLUGIN_DIR/.${filename}.XXXXXX")"
+
+    echo "Downloading $filename..."
+    rm -f "$temporary_file"
+    curl "${curl_options[@]}" --output "$temporary_file" "$url"
+
+    if [[ ! -s "$temporary_file" ]]; then
+        rm -f "$temporary_file"
+        echo "Downloaded plugin is empty: $filename" >&2
+        return 1
+    fi
+
+    mv -f "$temporary_file" "$PLUGIN_DIR/$filename"
+    echo "Installed: $PLUGIN_DIR/$filename"
+}
+
+if screen -list 2>/dev/null | grep -q '\.minecraft[[:space:]]'; then
+    echo "Stop the Minecraft server before installing plugins." >&2
+    exit 1
+fi
+
+if (( $# > 0 )); then
+    for url in "$@"; do
+        download_plugin "$url"
+    done
+else
+    echo "Paste an HTTPS plugin .jar URL, or press Enter to finish."
+    while true; do
+        read -r -p "Plugin URL: " url < /dev/tty
+        [[ -z "$url" ]] && break
+        download_plugin "$url"
+    done
+fi
+EOF
+
     cat > "$SERVER_DIR/restart.sh" <<EOF
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
 
-if ! "$SERVER_DIR/stop.sh"; then
+    SCRIPT_DIR="\$(cd -- "\$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)"
+
+    if ! "\$SCRIPT_DIR/stop.sh"; then
     echo "Restart cancelled because the server did not stop cleanly."
     exit 1
 fi
 
 sleep 2
 
-"$SERVER_DIR/start.sh"
+    "\$SCRIPT_DIR/start.sh"
 EOF
 
     cat > "$SERVER_DIR/console.sh" <<EOF
@@ -1245,7 +1253,7 @@ set -Eeuo pipefail
 
 SCREEN_NAME="minecraft"
 
-if ! screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+if ! screen -list | grep -q "\\.\${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server is not running."
     exit 1
 fi
@@ -1260,9 +1268,9 @@ set -Eeuo pipefail
 
 SCREEN_NAME="minecraft"
 
-if screen -list | grep -q "\\.${SCREEN_NAME}[[:space:]]"; then
+if screen -list | grep -q "\\.\${SCREEN_NAME}[[:space:]]"; then
     echo "Minecraft server: RUNNING"
-    screen -list | grep "\.${SCREEN_NAME}[[:space:]]"
+    screen -list | grep "\\.\${SCREEN_NAME}[[:space:]]"
 else
     echo "Minecraft server: STOPPED"
 fi
@@ -1274,6 +1282,7 @@ EOF
         "$SERVER_DIR/restart.sh" \
         "$SERVER_DIR/console.sh" \
         "$SERVER_DIR/status.sh" \
+        "$SERVER_DIR/plugin.sh" \
         "$SERVER_DIR/configure.sh"
 }
 
